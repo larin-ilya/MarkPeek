@@ -18,6 +18,7 @@ for x86_64.
 - CommonMark + GitHub extensions: tables, task lists, strikethrough, footnotes
 - UTF-8 / UTF-16LE / UTF-16BE files
 - Relative images next to the `.md` file are resolved automatically
+- **Links between `.md` files open inside the viewer**: a relative link resolves against the directory of the file that contains it, and after the jump the next link resolves against the new file. `Back`/`Forward` (Alt+←/→, or **Backspace** for Back in the preview) walk the chain, `#anchors` scroll inside the page, `http(s)` links open in the default browser and other local files in their system application (`.exe`/`.bat`/`.cmd`/`.ps1`/`.lnk` are never launched)
 - Drag & drop a file onto the window, or open from the command line: `MarkPeek.exe readme.md` / `markpeek readme.md`
 - `Ctrl+O` open, `F5` reload, `Ctrl+E` edit / preview, `Ctrl+S` save (UTF-8)
 - Windows only: optional per-user file association for `.md` (with icon)

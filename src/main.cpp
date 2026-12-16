@@ -17,6 +17,11 @@
 #include <windows.h>
 #include <ole2.h>
 #include <exdisp.h>
+#if defined(__has_include)
+#  if __has_include(<exdispid.h>)
+#    include <exdispid.h>
+#  endif
+#endif
 #include <oleidl.h>
 #include <ocidl.h>
 #include <oleauto.h>
@@ -39,7 +44,7 @@
 #include "resource.h"
 
 #define APP_NAME L"MarkPeek"
-#define APP_VERSION L"1.3.0"
+#define APP_VERSION L"1.4.0"
 
 static HWND g_hwnd = NULL;
 static HWND g_hwndBrowser = NULL;
@@ -48,12 +53,18 @@ static IWebBrowser2* g_wb = NULL;
 static IOleInPlaceActiveObject* g_pioipa = NULL;
 static std::wstring g_currentPath;
 static std::wstring g_tempHtmlPath;
+static std::wstring g_tempUrl;                    // file: URL of g_tempHtmlPath
+static std::wstring g_baseUrl;                    // <base href> of the shown document
+static std::wstring g_pendingFragment;            // anchor to scroll to after the next load
+static long g_restoreScrollY = -1;                // scroll offset to restore after a re-read
+static std::vector<std::wstring> g_tempFiles;     // every temp file created this session
+static int g_tempSeq = 0;
 static bool g_editing = false;
 static bool g_dirty = false;
 static UINT_PTR g_dirtyTimer = 0;
 
 enum { IDM_OPEN = 1001, IDM_RELOAD, IDM_ASSOC, IDM_UNASSOC, IDM_EXIT, IDM_ABOUT,
-       IDM_EDIT, IDM_SAVE };
+       IDM_EDIT, IDM_SAVE, IDM_BACK, IDM_FORWARD };
 enum { IDC_STATUS = 2001 };
 
 #define DIRTY_TIMER_ID 1
@@ -92,6 +103,132 @@ static std::wstring DirOf(const std::wstring& path) {
 static std::wstring BaseName(const std::wstring& path) {
     size_t p = path.find_last_of(L"\\/");
     return (p == std::wstring::npos) ? path : path.substr(p + 1);
+}
+
+// ---------------------------------------------------------------------------
+// URL helpers (base URL of the rendered document, file: URL decoding)
+
+// Percent-encodes a UTF-8 path for use inside a file: URL. Keeps
+// A-Z a-z 0-9 - _ . ~ / : and escapes every other byte (including '%',
+// spaces and all UTF-8 bytes >= 0x80) as %XX in upper case.
+static std::string PercentEncodeUrlPath(const std::string& utf8) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(utf8.size() + 8);
+    for (size_t i = 0; i < utf8.size(); i++) {
+        unsigned char c = (unsigned char)utf8[i];
+        bool keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':';
+        if (keep) {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+static int HexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// %XX -> raw bytes; a broken escape sequence is copied through as-is.
+static std::string PercentDecodeBytes(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = HexDigit(s[i + 1]);
+            int lo = HexDigit(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+// "file:///" + percent-encoded UTF-8 directory (forward slashes, trailing '/').
+// Returns an empty string when the directory is empty (welcome page): then no
+// <base> element is emitted and relative URLs keep the temp directory.
+static std::string BaseUrlFor(const std::wstring& dirW) {
+    if (dirW.empty()) return std::string();
+    std::wstring dir = dirW;
+    wchar_t last = dir[dir.size() - 1];
+    if (last != L'/' && last != L'\\') dir += L'/';
+    for (wchar_t& c : dir) if (c == L'\\') c = L'/';
+    std::string utf8 = WideToUtf8(dir.c_str(), (int)dir.size());
+    return "file:///" + PercentEncodeUrlPath(utf8);
+}
+
+static bool StartsWithI(const std::wstring& s, const std::wstring& prefix) {
+    if (s.size() < prefix.size()) return false;
+    return _wcsnicmp(s.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+
+// Defined next to IsOurTempPage; used earlier by the anchor and load handlers.
+static bool IsOwnDocumentUrl(const std::wstring& url);
+
+// Escapes a string so it can be pasted into a double-quoted JS literal.
+static std::wstring JsStringLiteral(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    out += L'"';
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c == L'"' || c == L'\\') {
+            out += L'\\';
+            out += c;
+        } else if (c == L'<') {
+            out += L"\\x3C";
+        } else if (c == L'>') {
+            out += L"\\x3E";
+        } else if (c < 32) {
+            wchar_t buf[8];
+            swprintf(buf, 8, L"\\u%04X", (unsigned)c);
+            out += buf;
+        } else {
+            out += c;
+        }
+    }
+    out += L'"';
+    return out;
+}
+
+// TEMP diagnostics: one line per navigation in %TEMP%\MarkPeek.log (UTF-8).
+// Kept until the Windows matrix passes; removed before the release commit.
+static std::wstring g_logPath;
+
+#define MP_BUILD_TAG L"linknav-27"
+
+// Off unless -d was given: a released viewer must not write files behind the
+// user's back, and the trace is only ever needed when something is reported.
+static bool g_logEnabled = false;
+
+static void MpLog(const std::wstring& line) {
+    if (!g_logEnabled) return;
+    if (g_logPath.empty()) {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        g_logPath = std::wstring(tmp) + L"MarkPeek.log";
+    }
+    static bool first = true;                 // one log per run, not an endless append
+    std::ofstream f(g_logPath.c_str(), std::ios::binary |
+                    (first ? std::ios::trunc : std::ios::app));
+    first = false;
+    if (!f) return;
+    std::string s = WideToUtf8(line.c_str(), (int)line.size());
+    s += "\r\n";
+    f.write(s.data(), (std::streamsize)s.size());
 }
 
 // Reads a file as UTF-8 (handles UTF-8 / UTF-16LE / UTF-16BE BOMs).
@@ -137,35 +274,6 @@ static bool MdToHtml(const std::string& md, std::string& outBody) {
     if (rc != 0) return false;
     outBody = body;
     return true;
-}
-
-// Rewrites relative image src="..." to absolute file:/// URLs so that images
-// next to the .md file are shown even though the HTML lives in %TEMP%.
-static void AbsolutizeImageSrcs(std::string& html, const std::wstring& dirW) {
-    if (dirW.empty()) return;
-    std::string base = WideToUtf8((L"file:///" + dirW).c_str());
-    for (char& c : base) if (c == '\\') c = '/';
-
-    std::string needle = "src=\"";
-    size_t pos = 0;
-    while ((pos = html.find(needle, pos)) != std::string::npos) {
-        size_t start = pos + needle.size();
-        size_t end = html.find('"', start);
-        if (end == std::string::npos) break;
-        std::string src = html.substr(start, end - start);
-        bool absolute =
-            src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0 ||
-            src.rfind("data:", 0) == 0 || src.rfind("file:", 0) == 0 ||
-            src.rfind("#", 0) == 0 || src.rfind("//", 0) == 0 || src.rfind("/", 0) == 0;
-        if (!absolute) {
-            std::string abs = base;
-            for (char c : src) abs += (c == ' ') ? "%20" : std::string(1, c);
-            html.replace(start, end - start, abs);
-            pos = start + abs.size();
-        } else {
-            pos = end + 1;
-        }
-    }
 }
 
 static std::string EscapeHtml(const std::string& s) {
@@ -278,7 +386,7 @@ function __mpSupText(el) {
 }
 
 function __mpImgText(el) {
-    var src = el.getAttribute("src") || "";
+    var src = el.getAttribute("data-mp-src") || el.getAttribute("src") || "";
     var alt = el.getAttribute("alt") || "";
     var title = el.getAttribute("title") || "";
     if (__mpBase !== "" && src.indexOf("file:///") === 0) {
@@ -312,7 +420,7 @@ function __mpInlineNode(n, inCell, afterBr) {
     if (tag === "a") {
         var cls = n.className ? (" " + n.className + " ") : "";
         if (cls.indexOf(" footnote-backref ") >= 0) return "";   // skip
-        var href = n.getAttribute("href") || "";
+        var href = n.getAttribute("data-mp-href") || n.getAttribute("href") || "";
         var title = n.getAttribute("title") || "";
         var txt = __mpInline(n, inCell);
         if (txt === "") return "";
@@ -594,15 +702,186 @@ function __mpClearDirty() {
     try { document.body.removeAttribute("data-markpeek-dirty"); } catch (e) {}
 }
 
+// Page offset of an element: offsetTop is relative to its offset parent.
+function __mpPageTop(el) {
+    var top = 0, n = el;
+    while (n) { top += n.offsetTop || 0; n = n.offsetParent; }
+    return top;
+}
+
+// Puts the caret into the first block that is visible at the given scroll
+// offset. Without this, typing right after Ctrl+E inserts at the top of the
+// document (where focus() left the caret) and the view jumps there.
+function __mpPlaceCaretAt(c, y) {
+    var kids = c.childNodes, el = null;
+    for (var i = 0; i < kids.length; i++) {
+        var n = kids[i];
+        if (n.nodeType !== 1) continue;
+        var top = __mpPageTop(n);
+        if (top + (n.offsetHeight || 0) < y) continue;      // scrolled past it
+        el = n;
+        break;
+    }
+    if (!el) return false;
+    try {
+        var r = document.body.createTextRange();
+        r.moveToElementText(el);
+        r.collapse(true);
+        r.select();
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+// ---- block formatting (Ctrl+P) --------------------------------------------
+// Turns the block under the caret into a heading or a list according to the
+// markdown marker it starts with. This is an explicit action rather than a
+// typing rule: a rule that fires while the user is still typing moved the
+// caret under their hands, and "### " behaved differently from "## " because
+// the block IE had just created with Enter was not always a <p>.
+// The element the caret sits in. document.selection is the legacy IE API;
+// window.getSelection().getRangeAt(0).startContainer is the DOM one and is
+// used when the legacy call is missing or reports the content div itself.
+function __mpSelNode() {
+    try {
+        if (document.selection) {
+            var r = document.selection.createRange();
+            if (r && r.parentElement) {
+                var p = r.parentElement();
+                if (p) return p;
+            }
+        }
+    } catch (e) {}
+    try {
+        var s = window.getSelection ? window.getSelection() : null;
+        if (s && s.rangeCount > 0) {
+            var n = s.getRangeAt(0).startContainer;
+            if (n) return (n.nodeType === 3) ? n.parentNode : n;
+        }
+    } catch (e2) {}
+    return null;
+}
+
+// "div>div>p" for the caret, so the -d log shows where the selection really is.
+function __mpSelChain() {
+    var el = __mpSelNode(), out = "", guard = 0;
+    if (!el) return "none";
+    while (el && guard++ < 12) {
+        out = (el.tagName ? el.tagName.toLowerCase() : "?") + (out ? ">" + out : "");
+        if (!el.tagName || el.tagName.toLowerCase() === "html") break;
+        el = el.parentNode;
+    }
+    return out;
+}
+
+function __mpCaretBlock(c) {
+    var el = __mpSelNode(), guard = 0;
+    while (el && el !== c && el.parentNode !== c && guard++ < 100) el = el.parentNode;
+    return (el && el !== c) ? el : null;
+}
+
+// Drops the first n characters of the block's text (the markdown marker).
+function __mpDropPrefix(el, n) {
+    while (n > 0 && el.firstChild && el.firstChild.nodeType === 3) {
+        var v = el.firstChild.nodeValue || "";
+        if (v.length <= n) { n -= v.length; el.removeChild(el.firstChild); continue; }
+        el.firstChild.nodeValue = v.substring(n);
+        return;
+    }
+}
+
+function __mpCaretInto(el) {
+    try {
+        var r = document.body.createTextRange();
+        r.moveToElementText(el);
+        r.collapse(true);
+        r.select();
+    } catch (e) {}
+}
+
+function __mpReplaceBlock(c, el, fresh, caretIn) {
+    c.replaceChild(fresh, el);
+    __mpCaretInto(caretIn || fresh);
+    try { document.body.setAttribute("data-markpeek-dirty", "1"); } catch (e) {}
+    __mpDirty = true;
+}
+
+function __mpFormatBlock() {
+    var c = document.getElementById("markpeek-content");
+    var trace = function (s) { try { document.body.setAttribute("data-mp-rule", s); } catch (e) {} };
+    if (!c) { trace("no content"); return false; }
+    var el = __mpCaretBlock(c);
+    var how = "sel";
+    if (!el) {
+        // No usable caret: take the last block that actually starts with a
+        // marker - in practice the line the user just typed.
+        var chain = __mpSelChain();
+        for (var i = c.childNodes.length - 1; i >= 0; i--) {
+            var k = c.childNodes[i];
+            if (!k || k.nodeType !== 1 || !k.tagName) continue;
+            var kt = k.textContent || k.innerText || "";
+            if (/^(#{1,6}[ \t]|[-*+]|\d{1,9}[.)])/.test(kt)) { el = k; break; }
+        }
+        if (!el) { trace("no block, sel=" + chain); return false; }
+        how = "scan";
+    }
+    var t = el.textContent || el.innerText || "";
+    var m = /^(#{1,6})([ \t]+|$)/.exec(t);
+    if (m) {
+        var h = document.createElement("h" + m[1].length);
+        __mpDropPrefix(el, m[0].length);
+        while (el.firstChild) h.appendChild(el.firstChild);
+        __mpReplaceBlock(c, el, h);
+        trace("hit h" + m[1].length + " (" + how + ")");
+        return true;
+    }
+    m = /^([-*+])[ \t]*/.exec(t);
+    if (m) {
+        __mpDropPrefix(el, m[0].length);
+        var li = document.createElement("li");
+        while (el.firstChild) li.appendChild(el.firstChild);
+        var ul = document.createElement("ul");
+        ul.appendChild(li);
+        __mpReplaceBlock(c, el, ul, li);
+        trace("hit ul (" + how + ")");
+        return true;
+    }
+    m = /^(\d{1,9})[.)][ \t]*/.exec(t);
+    if (m) {
+        __mpDropPrefix(el, m[0].length);
+        var li2 = document.createElement("li");
+        while (el.firstChild) li2.appendChild(el.firstChild);
+        var ol = document.createElement("ol");
+        ol.appendChild(li2);
+        __mpReplaceBlock(c, el, ol, li2);
+        trace("hit ol (" + how + ")");
+        return true;
+    }
+    trace("no marker (" + how + "): " + t.substring(0, 40));
+    return false;
+}
+
 function __mpSetMode(on) {
     var c = document.getElementById("markpeek-content");
     if (!c) return;
+    var y = 0;
+    try { y = document.documentElement.scrollTop || document.body.scrollTop || 0; } catch (e0) {}
     document.body.className = on ? "mp-editing" : "";
     c.contentEditable = on ? "true" : "false";
     c.oninput = on ? __mpSetDirtyFlag : null;
     __mpDirty = false;
     try { document.body.removeAttribute("data-markpeek-dirty"); } catch (e) {}
     try { c.focus(); } catch (e) {}
+    // focus() scrolls the whole content block into view, i.e. to the very top:
+    // put the view back where the reader was, now and after the deferred scroll.
+    if (on && y > 0) {
+        __mpPlaceCaretAt(c, y);                    // the caret, not the document top
+        var back = function () { try { window.scrollTo(0, y); } catch (e1) {} };
+        back();
+        setTimeout(back, 0);
+        setTimeout(back, 60);
+    }
 }
 
 // Runs the DOM -> Markdown conversion and hands the result to the host.
@@ -657,10 +936,132 @@ function __mpToMd() {
     __mpResult = out;
     return out;
 }
+
+// Scrolls to the element with the given id (footnotes, anchor links). Called
+// from the host when a "#..." link is clicked: with <base> in place IE would
+// otherwise resolve the fragment against the file's directory.
+function __mpScrollToFragment(id) {
+    if (!id) return false;
+    var tries = 0;
+    function go() {
+        var el = null;
+        try { el = document.getElementById(id); } catch (e) { el = null; }
+        if (el) { try { el.scrollIntoView(true); } catch (e2) {} }
+        // The host calls this from DocumentComplete, but IE restores the
+        // previous scroll position after the load finishes and can also
+        // assign heading ids in the load handler: repeat a couple of times.
+        if (tries < 2) { tries++; setTimeout(go, tries === 1 ? 60 : 200); }
+        return el !== null;
+    }
+    return go();
+}
+
+// Restores the scroll offset after the host re-rendered the document (leaving
+// edit mode). Repeated for the same reason as __mpScrollToFragment: IE resets
+// the scroll once the load finishes.
+function __mpScrollToY(y) {
+    if (!y || y < 0) return false;
+    var tries = 0;
+    function go() {
+        try { window.scrollTo(0, y); } catch (e) {}
+        if (tries < 2) { tries++; setTimeout(go, tries === 1 ? 60 : 200); }
+    }
+    go();
+    return true;
+}
+
+// GitHub-style heading slug: lower case, keep [a-z0-9_-] and Cyrillic, turn
+// whitespace into '-', collapse and trim '-', fall back to "section".
+function __mpSlugify(text) {
+    var s = (text === null || text === undefined) ? "" : String(text);
+    s = s.toLowerCase();
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+        var ch = s.charAt(i);
+        var code = s.charCodeAt(i);
+        if ((code >= 0x61 && code <= 0x7a) ||          // a-z
+            (code >= 0x30 && code <= 0x39) ||          // 0-9
+            code === 0x5f || code === 0x2d ||          // _ -
+            (code >= 0x0400 && code <= 0x04ff)) {      // Cyrillic
+            out += ch;
+        } else if (/\s/.test(ch)) {
+            out += "-";
+        }
+    }
+    out = out.replace(/-+/g, "-").replace(/^-+/, "").replace(/-+$/, "");
+    return out === "" ? "section" : out;
+}
+
+// Gives every heading in the content an id so that "#section" links resolve.
+// Existing ids (footnote targets, hand-written HTML) are never overwritten, and
+// collisions get -1, -2, ... which also keeps slugs away from fn-* / fnref-*.
+function __mpInitAnchors() {
+    var content = document.getElementById("markpeek-content");
+    if (!content) return;
+    var headings = [];
+    var all = content.getElementsByTagName("*");
+    for (var i = 0; i < all.length; i++) {
+        var tag = (all[i].tagName || "").toLowerCase();
+        if (/^h[1-6]$/.test(tag)) headings.push(all[i]);
+    }
+    for (var j = 0; j < headings.length; j++) {
+        var h = headings[j];
+        if (h.getAttribute("id")) continue;
+        var base = __mpSlugify(h.textContent || h.innerText || "");
+        var id = base;
+        var n = 1;
+        while (document.getElementById(id)) {
+            id = base + "-" + n;
+            n++;
+        }
+        h.setAttribute("id", id);
+    }
+}
+
+// Delegated click handler: a "#..." link scrolls inside the page instead of
+// navigating to the base directory (which <base> turns into a file listing).
+// Does nothing while editing, so links stay inert there.
+function __mpOnDocClick(e) {
+    e = e || window.event;
+    if (!e) return;
+    var body = document.body;
+    if (body && ((" " + (body.className || "") + " ").indexOf(" mp-editing ") >= 0)) return;
+    var node = e.target || e.srcElement;
+    var a = null;
+    while (node && node !== document) {
+        if (node.nodeType === 1 && (node.tagName || "").toLowerCase() === "a") {
+            a = node;
+            break;
+        }
+        node = node.parentNode;
+    }
+    if (!a) return;
+    var href = a.getAttribute("href") || "";
+    if (href.charAt(0) !== "#") return;
+    var id = href.substring(1);
+    try { id = decodeURIComponent(id); } catch (err) {}
+    __mpScrollToFragment(id);
+    if (e.preventDefault) e.preventDefault();
+    else e.returnValue = false;
+}
+
+// Anchor support in one place: heading ids on load, "#..." clicks delegated on
+// the document. addEventListener everywhere IE9+/WebKit, legacy fallback kept
+// for old Trident modes.
+if (window.addEventListener) {
+    window.addEventListener("load", __mpInitAnchors, false);
+} else {
+    window.onload = __mpInitAnchors;
+}
+if (document.addEventListener) {
+    document.addEventListener("click", __mpOnDocClick, false);
+} else if (document.attachEvent) {
+    document.attachEvent("onclick", __mpOnDocClick);
+}
 )JS";
 
 static std::string BuildHtml(const std::string& bodyHtml, const std::wstring& titleW,
-                             const std::wstring& baseDirW) {
+                             const std::wstring& baseDirW, const std::string& baseUrlUtf8) {
     std::string title = EscapeHtml(WideToUtf8(titleW.c_str()));
     std::string jsBase;
     if (!baseDirW.empty()) {
@@ -671,6 +1072,10 @@ static std::string BuildHtml(const std::string& bodyHtml, const std::wstring& ti
     std::string html;
     html.reserve(bodyHtml.size() + 8192);
     html += "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n";
+    // The base is the source file's directory: relative links and images
+    // resolve against the .md file, not against the %TEMP% copy of the HTML.
+    if (!baseUrlUtf8.empty())
+        html += "<base href=\"" + EscapeHtml(baseUrlUtf8) + "\">\n";
     html += "<meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">\n";
     html += "<title>" + title + "</title>\n<style>\n";
     html += kCss;
@@ -687,28 +1092,42 @@ static std::string BuildHtml(const std::string& bodyHtml, const std::wstring& ti
 // ---------------------------------------------------------------------------
 // WebBrowser control + JS bridge
 
+// file: URL for a local path (percent-encoded UTF-8, forward slashes).
+static std::wstring FileUrlFor(const std::wstring& path) {
+    std::wstring s = L"file:///" + path;
+    for (wchar_t& c : s) if (c == L'\\') c = L'/';
+    std::string utf8 = WideToUtf8(s.c_str(), (int)s.size());
+    return Utf8ToWide(PercentEncodeUrlPath(utf8));
+}
+
 static void ShowHtml(const std::string& html) {
     if (!g_wb) return;
-    if (!g_tempHtmlPath.empty()) {
-        DeleteFileW(g_tempHtmlPath.c_str());
-        g_tempHtmlPath.clear();
-    }
+    // One fresh file per render: a reused name lets IE serve its cached copy
+    // or keeps the previous file locked while it is rewritten. Old files are
+    // removed on DocumentComplete, not here.
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     wchar_t buf[64];
-    swprintf(buf, 64, L"MarkPeek_%lu.html", GetCurrentProcessId());
+    swprintf(buf, 64, L"MarkPeek_%lu_%d.html", GetCurrentProcessId(), ++g_tempSeq);
     g_tempHtmlPath = std::wstring(tmp) + buf;
     std::ofstream out(g_tempHtmlPath.c_str(), std::ios::binary);
     out.write(html.data(), (std::streamsize)html.size());
     out.close();
+    g_tempFiles.push_back(g_tempHtmlPath);
 
-    std::wstring url = L"file:///" + g_tempHtmlPath;
-    for (wchar_t& c : url) if (c == L'\\') c = L'/';
+    g_tempUrl = FileUrlFor(g_tempHtmlPath);
+
+    // Navigate with the raw path, as 1.3.0 did: a percent-encoded file: URL is
+    // decoded with the ANSI code page on some Russian systems and would not
+    // load. g_tempUrl stays encoded and is compared through SameUrl().
+    std::wstring navUrl = L"file:///" + g_tempHtmlPath;
+    for (wchar_t& c : navUrl) if (c == L'\\') c = L'/';
 
     VARIANT vUrl;
     VariantInit(&vUrl);
     vUrl.vt = VT_BSTR;
-    vUrl.bstrVal = SysAllocString(url.c_str());
+    MpLog(L"ShowHtml temp=" + g_tempHtmlPath + L" | nav=" + navUrl);
+    vUrl.bstrVal = SysAllocString(navUrl.c_str());
     g_wb->Navigate2(&vUrl, NULL, NULL, NULL, NULL);
     VariantClear(&vUrl);
 }
@@ -771,6 +1190,19 @@ static bool GetBodyAttribute(const wchar_t* aname, std::wstring& out) {
     VariantClear(&v);
     body->Release();
     return ok;
+}
+
+// Vertical scroll offset of the page on screen (0 when there is none yet).
+// The value travels through a <body> attribute: the return value of execScript
+// is not reliable in this control, while the export path already proves that
+// getAttribute works.
+static long CurrentScrollY() {
+    JsEval(L"document.body.setAttribute('data-mp-y', String("
+           L"document.documentElement.scrollTop || document.body.scrollTop || 0));");
+    std::wstring s;
+    if (!GetBodyAttribute(L"data-mp-y", s) || s.empty()) return 0;
+    long y = wcstol(s.c_str(), NULL, 10);
+    return y > 0 ? y : 0;
 }
 
 // Calls __mpExport() and returns the resulting Markdown.
@@ -838,6 +1270,599 @@ static void UpdateTitle() {
 }
 
 // ---------------------------------------------------------------------------
+// Link navigation: DWebBrowserEvents2 sink, URL classification, deferred open.
+//
+// The control must never navigate away from the temp document: every
+// navigation is either allowed (our own temp URL, about:) or cancelled and
+// handled here. Opening a file never happens inside Invoke() - the path is
+// posted to the window and opened from the message loop (WM_APP_OPEN_FILE),
+// otherwise navigation re-enters itself and hangs.
+
+#define WM_APP_OPEN_FILE (WM_APP + 1)
+#define WM_APP_SCROLL_FRAGMENT (WM_APP + 2)
+#define WM_APP_SHELL (WM_APP + 3)
+#define WM_APP_SCROLL_Y (WM_APP + 4)
+
+// DISPIDs from exdispid.h; defined here when an old MinGW lacks the header.
+#ifndef DISPID_BEFORENAVIGATE2
+#define DISPID_BEFORENAVIGATE2 250
+#endif
+#ifndef DISPID_NEWWINDOW2
+#define DISPID_NEWWINDOW2 251
+#endif
+#ifndef DISPID_DOCUMENTCOMPLETE
+#define DISPID_DOCUMENTCOMPLETE 259
+#endif
+#ifndef DISPID_NEWWINDOW3
+#define DISPID_NEWWINDOW3 273
+#endif
+
+class BrowserEvents;
+
+static BrowserEvents* g_events = NULL;
+static DWORD g_sinkCookie = 0;
+static IConnectionPoint* g_cp = NULL;
+
+// MSHTML hands file: URLs to BeforeNavigate2 as a bare path
+// ("C:\dir\a.md"), not as "file:///C:/dir/a.md". Everything downstream
+// (own-document check, fragment check, classification) expects a scheme.
+static std::wstring NormalizeUrl(const std::wstring& url) {
+    if (url.empty()) return url;
+    if (url.find(L"://") != std::wstring::npos) return url;      // has a scheme
+    if (url.size() > 2 && url[1] == L':' &&
+        ((url[0] >= L'A' && url[0] <= L'Z') || (url[0] >= L'a' && url[0] <= L'z'))) {
+        std::wstring p = url;                                    // C:\dir\a.md
+        for (wchar_t& c : p) if (c == L'\\') c = L'/';
+        return L"file:///" + p;
+    }
+    if (url[0] == L'\\' || url[0] == L'/') {                    // \\server\share
+        std::wstring p = url;
+        for (wchar_t& c : p) if (c == L'\\') c = L'/';
+        return L"file:" + p;
+    }
+    return url;                                                  // about:, mailto:, ...
+}
+
+// MSHTML turns a file: URL into a path by mapping every byte of the UTF-8 name
+// to the character with the same code ("тест" = D1 82 D0 B5 ... arrives as
+// "Ñ\x82Ðµ..."), sometimes more than once. Undo one such layer.
+static bool UndoLatin1Layer(const std::wstring& in, std::wstring& out) {
+    if (in.empty()) return false;
+    std::string bytes;
+    bytes.reserve(in.size());
+    for (wchar_t c : in) {
+        if (c > 0xFF) return false;              // not a byte-per-character string
+        bytes.push_back((char)(unsigned char)c);
+    }
+    out = Utf8ToWide(bytes);
+    return !out.empty() && out != in;
+}
+
+// MSHTML decodes the %XX escapes of a file: URL with CP1252 (Latin-1), not
+// with the ANSI code page: "п" (D0 BF) becomes "Ð¿" and, because the URL is
+// converted to a path a second time, "ÃÂ¿". Undo one such layer. The round trip
+// through the code page must be exact, so a normal name is never mangled.
+static bool UndoAnsiLayer(const std::wstring& in, UINT cp, std::wstring& out) {
+    if (in.empty()) return false;
+    int n = WideCharToMultiByte(cp, 0, in.c_str(), (int)in.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return false;
+    std::string bytes((size_t)n, '\0');
+    WideCharToMultiByte(cp, 0, in.c_str(), (int)in.size(), &bytes[0], n, NULL, NULL);
+    std::wstring back((size_t)n, L'\0');
+    int w = MultiByteToWideChar(cp, 0, bytes.data(), n, &back[0], n);
+    if (w != (int)in.size()) return false;
+    back.resize((size_t)w);
+    if (back != in) return false;
+    out = Utf8ToWide(bytes);
+    return !out.empty() && out != in;
+}
+
+static bool ResolvePathFromFileUrl(const std::wstring& url, std::wstring& outPath) {
+    outPath.clear();
+    std::wstring u = url;
+    size_t hash = u.find(L'#');                 // drop #fragment first, then ?query
+    if (hash != std::wstring::npos) u = u.substr(0, hash);
+    size_t query = u.find(L'?');
+    if (query != std::wstring::npos) u = u.substr(0, query);
+    if (u.empty()) return false;
+
+    // 1) SHLWAPI handles the URLs IE produces on most systems.
+    {
+        wchar_t buf[2048];
+        DWORD cch = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+        if (SUCCEEDED(PathCreateFromUrlW(u.c_str(), buf, &cch, 0)) && FileExists(buf)) {
+            outPath = buf;
+            return true;
+        }
+    }
+
+    // 2) Manual: strip the scheme, percent-decode the bytes, read them as UTF-8.
+    std::wstring rest = u;
+    if (StartsWithI(rest, L"file://")) rest = rest.substr(7);
+    else if (StartsWithI(rest, L"file:")) rest = rest.substr(5);
+    size_t start = 0;
+    while (start < rest.size() && (rest[start] == L'/' || rest[start] == L'\\')) start++;
+    rest = rest.substr(start);
+    std::string bytes = PercentDecodeBytes(WideToUtf8(rest.c_str(), (int)rest.size()));
+    if (bytes.empty()) return false;
+
+    {
+        std::wstring p = Utf8ToWide(bytes);
+        for (wchar_t& c : p) if (c == L'/') c = L'\\';
+        if (!p.empty() && FileExists(p)) {
+            outPath = p;
+            return true;
+        }
+    }
+
+    // 3) The same bytes read with the ANSI code page: on a Russian Windows IE
+    //    may percent-encode file: URLs in CP1251 instead of UTF-8.
+    {
+        int n = MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)bytes.size(), NULL, 0);
+        if (n > 0) {
+            std::wstring p((size_t)n, L'\0');
+            MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)bytes.size(), &p[0], n);
+            for (wchar_t& c : p) if (c == L'/') c = L'\\';
+            if (FileExists(p)) {
+                outPath = p;
+                return true;
+            }
+        }
+    }
+    // 4) IE decodes the %XX escapes of a UTF-8 path with the ANSI code page and
+    //    may do it more than once ("п" -> "Ð¿" -> "ÃÂ¿"), so the name we get
+    //    back is mojibake of unknown depth. Walk up to three layers in both
+    //    directions and take the first candidate that exists on disk; every
+    //    step must be a lossless round trip, so ordinary names never change.
+    {
+        std::wstring base = Utf8ToWide(bytes);
+        for (wchar_t& c : base) if (c == L'/') c = L'\\';
+        static const UINT kCps[2] = { 1252, CP_ACP };
+        std::vector<std::wstring> cur(1, base), seen(1, base), next;
+        for (int layer = 1; layer <= 3 && !cur.empty(); layer++) {
+            next.clear();
+            for (size_t i = 0; i < cur.size(); i++) {
+                for (int k = 0; k < 3; k++) {
+                    std::wstring cand;
+                    bool ok = k == 0 ? UndoLatin1Layer(cur[i], cand)
+                                     : UndoAnsiLayer(cur[i], kCps[k - 1], cand);
+                    if (!ok) continue;
+                    for (wchar_t& c : cand) if (c == L'/') c = L'\\';
+                    bool dup = false;
+                    for (size_t j = 0; j < seen.size() && !dup; j++) dup = seen[j] == cand;
+                    if (dup) continue;
+                    seen.push_back(cand);
+                    if (FileExists(cand)) {
+                        MpLog(L"repair L" + std::to_wstring(layer) + L" -> " + cand +
+                              L"  FOUND");
+                        outPath = cand;
+                        return true;
+                    }
+                    next.push_back(cand);
+                }
+            }
+            cur.swap(next);
+            if (cur.size() > 12) cur.resize(12);
+        }
+        MpLog(L"repair: no candidate exists for " + base);
+    }
+    return false;
+}
+
+static std::wstring PercentDecodeW(const std::wstring& s) {
+    std::string utf8 = WideToUtf8(s.c_str(), (int)s.size());
+    return Utf8ToWide(PercentDecodeBytes(utf8));
+}
+
+// Comparison key for a URL: percent-decoded, forward slashes, no trailing '/'.
+// IE may hand back the same file URL with a different encoding than the one we
+// navigated to, so a raw string compare is not enough.
+static std::wstring UrlKey(const std::wstring& url) {
+    std::wstring s = PercentDecodeW(url);
+    for (wchar_t& c : s) if (c == L'\\') c = L'/';
+    while (s.size() > 1 && s[s.size() - 1] == L'/') s.erase(s.size() - 1);
+    return s;
+}
+
+static bool SameUrl(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    if (_wcsicmp(a.c_str(), b.c_str()) == 0) return true;
+    std::wstring ka = UrlKey(a), kb = UrlKey(b);
+    return _wcsicmp(ka.c_str(), kb.c_str()) == 0;
+}
+
+// Splits "…#fragment"; returns false when there is no fragment. The url of a
+// fragment link resolved against <base> is the base directory itself, so an
+// empty part before '#' also counts as the current document.
+static bool IsFragmentOfCurrent(const std::wstring& url, std::wstring& fragment) {
+    size_t hash = url.find(L'#');
+    if (hash == std::wstring::npos) return false;
+    fragment = url.substr(hash + 1);
+    std::wstring before = url.substr(0, hash);
+    if (before.empty()) return true;
+    if (IsOwnDocumentUrl(before)) return true;
+    if (!g_baseUrl.empty() && SameUrl(before, g_baseUrl)) return true;
+    if (!g_tempHtmlPath.empty() &&                 // "#x" resolved against the temp file
+        SameUrl(before, FileUrlFor(DirOf(g_tempHtmlPath)))) return true;
+    return false;
+}
+
+static bool ExtInList(const std::wstring& path, const wchar_t* const* list, size_t count) {
+    const wchar_t* ext = PathFindExtensionW(path.c_str());
+    if (!ext || !*ext) return false;
+    for (size_t i = 0; i < count; i++)
+        if (_wcsicmp(ext, list[i]) == 0) return true;
+    return false;
+}
+
+static bool IsMarkdownFile(const std::wstring& path) {
+    static const wchar_t* const kMd[] = {
+        L".md", L".markdown", L".mdown", L".mkd", L".mdx", L".txt"
+    };
+    return ExtInList(path, kMd, sizeof(kMd) / sizeof(kMd[0]));
+}
+
+static bool IsDangerousFile(const std::wstring& path) {
+    static const wchar_t* const kBad[] = {
+        L".exe", L".com", L".bat", L".cmd", L".ps1", L".psm1", L".vbs", L".vbe",
+        L".js", L".jse", L".wsf", L".wsh", L".msi", L".msp", L".scr", L".pif",
+        L".lnk", L".url", L".reg", L".hta", L".cpl", L".jar", L".application"
+    };
+    return ExtInList(path, kBad, sizeof(kBad) / sizeof(kBad[0]));
+}
+
+// Deferred actions: nothing that can block or re-enter the document may run
+// inside Invoke() (execScript and ShellExecute both do). Each request is posted
+// to the window, which takes ownership of the string.
+static void PostStringMessage(UINT msg, const std::wstring& payload) {
+    std::wstring* p = new std::wstring(payload);
+    if (!PostMessageW(g_hwnd, msg, 0, (LPARAM)p)) delete p;
+}
+
+// A link may name an anchor of the target file: the fragment has to survive
+// until the new document is loaded, so it travels with the request.
+struct OpenRequest {
+    std::wstring path;
+    std::wstring fragment;
+};
+
+// Best-effort readable path for a URL that points at no existing file: the same
+// decoding as ResolvePathFromFileUrl, minus the existence test, so the message
+// names the file the way the user sees it instead of echoing the Latin-1
+// mojibake MSHTML hands back ("Ð¿Ñ€Ð¾Ð´Ð¾Ð»Ð¶Ð°ÐµÐ¼" instead of "продолжаем").
+static std::wstring BestEffortPathFromUrl(const std::wstring& url) {
+    std::wstring u = url;
+    size_t cut = u.find_first_of(L"#?");
+    if (cut != std::wstring::npos) u = u.substr(0, cut);
+    if (StartsWithI(u, L"file://")) u = u.substr(7);
+    else if (StartsWithI(u, L"file:")) u = u.substr(5);
+    size_t start = 0;
+    while (start < u.size() && (u[start] == L'/' || u[start] == L'\\')) start++;
+    u = u.substr(start);
+    std::string bytes = PercentDecodeBytes(WideToUtf8(u.c_str(), (int)u.size()));
+    std::wstring p = Utf8ToWide(bytes);
+    std::wstring fixed;
+    if (UndoLatin1Layer(p, fixed)) p = fixed;
+    for (wchar_t& c : p) if (c == L'/') c = L'\\';
+    return p;
+}
+
+static void PostOpen(const std::wstring& path, const std::wstring& fragment = std::wstring()) {
+    OpenRequest* req = new OpenRequest();
+    req->path = path;
+    req->fragment = fragment;
+    if (!PostMessageW(g_hwnd, WM_APP_OPEN_FILE, 0, (LPARAM)req)) delete req;
+}
+
+static void PostScrollToFragment(const std::wstring& fragment) {
+    if (fragment.empty()) return;
+    PostStringMessage(WM_APP_SCROLL_FRAGMENT, fragment);
+}
+
+static void PostShell(const std::wstring& target) {
+    PostStringMessage(WM_APP_SHELL, target);
+}
+
+static void OpenWithShell(const std::wstring& target) {
+    INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", target.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    if (r <= 32) SetStatus(L"Blocked: " + target);
+    else SetStatus(L"Opened externally: " + target);
+}
+
+// Runs in the window procedure, never inside the sink.
+static void ScrollToFragment(const std::wstring& fragment) {
+    if (fragment.empty()) return;
+    // md4c percent-encodes non-ASCII in href, the id is raw text: decode first.
+    std::wstring id = PercentDecodeW(fragment);
+    std::wstring js = L"__mpScrollToFragment(" + JsStringLiteral(id) + L");";
+    JsEval(js.c_str());
+}
+
+// Classifies a link target and starts the resulting action. The navigation is
+// always cancelled by the caller; `allowFile` is false for new windows, where
+// only external URLs are of interest.
+static bool EndsWithI(const std::wstring& s, const std::wstring& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return _wcsicmp(s.c_str() + (s.size() - suffix.size()), suffix.c_str()) == 0;
+}
+
+static std::wstring FileNameOf(const std::wstring& path) {
+    size_t cut = path.find_last_of(L"\\/");
+    return (cut == std::wstring::npos) ? path : path.substr(cut + 1);
+}
+
+// Is this URL one of our own rendered pages? The URL itself is not a reliable
+// key - IE reports a local document as a bare path, may hand back a short 8.3
+// name, a different case or a different percent-encoding - but the file name is
+// ours: every render is MarkPeek_<pid>_<n>.html in the process temp directory.
+// Without this, a page we failed to recognise was treated as a user file and
+// opened in the default browser instead of the window (Windows Server 2019).
+static bool IsOurTempPage(const std::wstring& url) {
+    if (!StartsWithI(url, L"file:")) return false;
+    wchar_t prefix[48];
+    swprintf(prefix, 48, L"MarkPeek_%lu_", GetCurrentProcessId());
+    std::wstring path;
+    if (ResolvePathFromFileUrl(url, path)) {
+        std::wstring name = FileNameOf(path);
+        return StartsWithI(name, prefix) && EndsWithI(name, L".html");
+    }
+    // The URL could not be turned into a path (IE can hand back something
+    // unusual); our pages are the only files named MarkPeek_<pid>_*.html.
+    return url.find(prefix) != std::wstring::npos && EndsWithI(url, L".html");
+}
+
+// Our own rendered document? Comparing URLs alone is not enough: GetTempPathW
+// can hand back a short 8.3 name (C:\Users\USER~1\AppData\Local\Temp\2)
+// while IE reports the long path for the very same file, so the strings differ
+// and everything keyed on them - anchor scrolling, scroll restore - was skipped
+// in silence (Windows Server 2019, rc17).
+static bool IsOwnDocumentUrl(const std::wstring& url) {
+    if (url.empty()) return true;
+    return SameUrl(url, g_tempUrl) || IsOurTempPage(url);
+}
+
+static void HandleLinkUrl(const std::wstring& rawUrl, bool allowFile) {
+    std::wstring url = NormalizeUrl(rawUrl);
+    if (url.empty()) return;
+    if (StartsWithI(url, L"javascript:") || StartsWithI(url, L"data:")) return;
+
+    if (allowFile && StartsWithI(url, L"file:")) {
+        std::wstring path;
+        if (!ResolvePathFromFileUrl(url, path)) {
+            // Either the file is gone or the URL is a name we cannot decode;
+            // say so with the readable name, not with the raw URL.
+            std::wstring shown = BestEffortPathFromUrl(url);
+            if (shown.empty()) shown = url;
+            MpLog(L"missing: " + shown);
+            SetStatus(L"Not found: " + shown);       // readable name, not the raw URL
+            return;
+        }
+        if (SameUrl(FileUrlFor(path), g_tempUrl) || IsOurTempPage(url)) return;   // our own page
+        if (IsMarkdownFile(path)) {
+            std::wstring fragment;
+            size_t hash = url.find(L'#');
+            if (hash != std::wstring::npos) fragment = url.substr(hash + 1);
+            PostOpen(path, fragment);
+            return;
+        }
+        if (IsDangerousFile(path)) {
+            SetStatus(L"Refused to run executable: " + path);
+            return;
+        }
+        PostShell(path);
+        return;
+    }
+    if (StartsWithI(url, L"http:") || StartsWithI(url, L"https:") ||
+        StartsWithI(url, L"mailto:") || StartsWithI(url, L"ftp:")) {
+        PostShell(url);
+        return;
+    }
+    SetStatus(L"Blocked: " + url);
+}
+
+// Removes every temp render except the one on screen; failures stay on the
+// list and are retried on the next DocumentComplete (IE may still hold them).
+static void CleanupTempFiles() {
+    std::vector<std::wstring> keep;
+    keep.reserve(g_tempFiles.size());
+    for (size_t i = 0; i < g_tempFiles.size(); i++) {
+        const std::wstring& f = g_tempFiles[i];
+        if (!g_tempHtmlPath.empty() && _wcsicmp(f.c_str(), g_tempHtmlPath.c_str()) == 0) {
+            keep.push_back(f);
+            continue;
+        }
+        if (!DeleteFileW(f.c_str())) keep.push_back(f);
+    }
+    g_tempFiles.swap(keep);
+}
+
+static void SetVariantBool(VARIANT* v, BOOL value) {
+    if (!v) return;
+    if (v->vt == (VT_BOOL | VT_BYREF) && v->pboolVal) {
+        *v->pboolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+    } else if (v->vt == VT_BOOL) {
+        v->boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+    }
+}
+
+// DWebBrowserEvents2 declares URL/Headers/PostData/TargetFrameName as VARIANT*,
+// so IDispatch::Invoke hands them over wrapped in VT_BYREF|VT_VARIANT. Without
+// unwrapping, BeforeNavigate2 sees an empty URL and every navigation looks
+// foreign (that is a blank window, not a missing feature).
+static std::wstring VariantToWStr(const VARIANT& v) {
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return VariantToWStr(*v.pvarVal);
+    if (v.vt == VT_BSTR && v.bstrVal) return std::wstring(v.bstrVal, SysStringLen(v.bstrVal));
+    if (v.vt == (VT_BSTR | VT_BYREF) && v.pbstrVal && *v.pbstrVal) {
+        BSTR b = *v.pbstrVal;
+        return std::wstring(b, SysStringLen(b));
+    }
+    return std::wstring();
+}
+
+static IDispatch* VariantToDisp(const VARIANT& v) {
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return VariantToDisp(*v.pvarVal);
+    if (v.vt == VT_DISPATCH) return v.pdispVal;
+    if (v.vt == (VT_DISPATCH | VT_BYREF) && v.ppdispVal) return *v.ppdispVal;
+    return NULL;
+}
+
+// Our own control, or a subframe / foreign browser object? Only a positively
+// identified *other* IWebBrowser2 counts as foreign: treating an unknown
+// dispatch as "not ours" would cancel our own document and leave the window
+// empty, which is the worse failure.
+static bool IsOwnBrowser(IDispatch* pDisp) {
+    if (!pDisp || !g_wb) return true;
+    if ((IDispatch*)g_wb == pDisp) return true;
+    IWebBrowser2* wb = NULL;
+    if (FAILED(pDisp->QueryInterface(IID_IWebBrowser2, (void**)&wb)) || !wb) return true;
+    bool same = (wb == g_wb);
+    wb->Release();
+    return same;
+}
+
+// DWebBrowserEvents2 sink. Everything interesting happens in Invoke().
+class BrowserEvents : public IDispatch {
+public:
+    BrowserEvents() : m_ref(1) {}
+    virtual ~BrowserEvents() {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = NULL;
+        if (riid == IID_IUnknown || riid == IID_IDispatch) {
+            *ppv = (IDispatch*)this;
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() { return ++m_ref; }
+    STDMETHODIMP_(ULONG) Release() {
+        ULONG r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHODIMP GetTypeInfoCount(UINT* pctinfo) {
+        if (pctinfo) *pctinfo = 0;
+        return S_OK;
+    }
+    STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo** pp) {
+        if (pp) *pp = NULL;
+        return E_NOTIMPL;
+    }
+    STDMETHODIMP GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) { return E_NOTIMPL; }
+    STDMETHODIMP Invoke(DISPID dispIdMember, REFIID riid, LCID lcid, WORD wFlags,
+                        DISPPARAMS* pDispParams, VARIANT* pVarResult,
+                        EXCEPINFO* pExcepInfo, UINT* puArgErr);
+private:
+    ULONG m_ref;
+};
+
+static void AdviseBrowserEvents() {
+    if (!g_wb || !g_events || g_cp) return;
+    IConnectionPointContainer* cpc = NULL;
+    if (FAILED(g_wb->QueryInterface(IID_IConnectionPointContainer, (void**)&cpc)) || !cpc) return;
+    if (SUCCEEDED(cpc->FindConnectionPoint(DIID_DWebBrowserEvents2, &g_cp)) && g_cp)
+        g_cp->Advise((IDispatch*)g_events, &g_sinkCookie);
+    cpc->Release();
+}
+
+static void UnadviseBrowserEvents() {
+    if (!g_cp) return;
+    if (g_sinkCookie) g_cp->Unadvise(g_sinkCookie);
+    g_cp->Release();
+    g_cp = NULL;
+    g_sinkCookie = 0;
+}
+
+STDMETHODIMP BrowserEvents::Invoke(DISPID dispIdMember, REFIID, LCID, WORD,
+                                   DISPPARAMS* pDispParams, VARIANT*, EXCEPINFO*, UINT*) {
+    if (!pDispParams || !pDispParams->rgvarg) return S_OK;
+    VARIANT* a = pDispParams->rgvarg;      // arguments arrive in reverse order
+    UINT n = pDispParams->cArgs;
+
+    switch (dispIdMember) {
+    case DISPID_BEFORENAVIGATE2: {
+        if (n < 7) return S_OK;
+        if (!IsOwnBrowser(VariantToDisp(a[6]))) {    // subframe: never let it run
+            SetVariantBool(&a[0], TRUE);
+            return S_OK;
+        }
+        std::wstring rawUrl = VariantToWStr(a[5]);
+        std::wstring url = NormalizeUrl(rawUrl);
+        std::wstring fragment;
+        bool cancel = true;
+        { wchar_t vt[16]; swprintf(vt, 16, L"%d", (int)a[5].vt);
+          MpLog(std::wstring(L"BeforeNavigate2 vt=") + vt + L" url=" + rawUrl +
+                (url == rawUrl ? L"" : L" -> " + url)); }
+        bool own = SameUrl(url, g_tempUrl) || StartsWithI(url, L"about:") ||
+                   IsOurTempPage(url);
+        if (!own && StartsWithI(url, L"file:") &&         // belt and braces; our temp
+            url.find(L"MarkPeek_") != std::wstring::npos) {  // name is always in it
+            std::wstring p;
+            if (ResolvePathFromFileUrl(url, p) && !g_tempHtmlPath.empty() &&
+                _wcsicmp(p.c_str(), g_tempHtmlPath.c_str()) == 0) own = true;
+        }
+        if (own) {
+            cancel = false;                          // our own document
+        } else if (StartsWithI(url, L"javascript:") || StartsWithI(url, L"data:")) {
+            cancel = true;
+        } else if (IsFragmentOfCurrent(url, fragment)) {
+            cancel = true;
+            PostScrollToFragment(fragment);
+        } else {
+            HandleLinkUrl(url, true);
+            cancel = true;
+        }
+        MpLog(std::wstring(L"nav: own=") + (own ? L"1" : L"0") +
+              L" cancel=" + (cancel ? L"1" : L"0") + L" temp=" + g_tempUrl);
+        if (cancel) SetVariantBool(&a[0], TRUE);
+        return S_OK;
+    }
+    case DISPID_NEWWINDOW2: {
+        if (n >= 1) {
+            SetVariantBool(&a[0], TRUE);
+            if (n >= 2 && a[1].vt == (VT_DISPATCH | VT_BYREF) && a[1].ppdispVal)
+                *a[1].ppdispVal = NULL;
+        }
+        return S_OK;
+    }
+    case DISPID_NEWWINDOW3: {
+        if (n >= 1) SetVariantBool(&a[0], TRUE);
+        if (n >= 5 && a[4].vt == (VT_DISPATCH | VT_BYREF) && a[4].ppdispVal)
+            *a[4].ppdispVal = NULL;
+        if (n >= 3) HandleLinkUrl(VariantToWStr(a[2]), false);  // _blank: external only
+        return S_OK;
+    }
+    case DISPID_DOCUMENTCOMPLETE:
+        if (n >= 1) MpLog(L"DocumentComplete url=" + VariantToWStr(a[0]));
+        if (n < 2 || IsOwnBrowser(VariantToDisp(a[1]))) {
+            // Same as BeforeNavigate2: IE reports a local document as a bare
+            // path, so normalise before comparing with g_tempUrl - otherwise
+            // the pending anchor is silently dropped.
+            std::wstring url = n >= 1 ? NormalizeUrl(VariantToWStr(a[0]))
+                                      : std::wstring();
+            CleanupTempFiles();
+            // Scroll to the anchor the link asked for, but only for our own
+            // document: a late DocumentComplete of the previous page must not
+            // eat the fragment. The scroll itself is posted as well.
+            if (!g_pendingFragment.empty() && IsOwnDocumentUrl(url)) {
+                std::wstring fragment = g_pendingFragment;
+                g_pendingFragment.clear();
+                MpLog(L"scroll to #" + fragment);
+                PostScrollToFragment(fragment);
+            } else if (g_restoreScrollY > 0 && IsOwnDocumentUrl(url)) {
+                MpLog(L"restore y=" + std::to_wstring(g_restoreScrollY));
+                PostMessageW(g_hwnd, WM_APP_SCROLL_Y, 0, (LPARAM)g_restoreScrollY);
+                g_restoreScrollY = -1;
+            }
+        }
+        return S_OK;
+    }
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Edit mode (WYSIWYG, same rendered document)
 
 static bool PromptSaveIfDirty();
@@ -846,6 +1871,24 @@ static void LeaveEditMode();
 
 static bool SaveCurrentFile() {
     if (!g_editing || g_currentPath.empty()) return false;
+    // Last line of defence for "what is on screen is our render of
+    // g_currentPath": if the control has navigated somewhere else (a navigation
+    // that slipped past the sink), exporting that foreign document would
+    // overwrite the user's file with a stranger's content. Refuse instead; F5
+    // re-renders the file and makes the two match again.
+    std::wstring locUrl;
+    if (g_wb) {
+        BSTR loc = NULL;
+        if (SUCCEEDED(g_wb->get_LocationURL(&loc)) && loc) {
+            locUrl.assign(loc, SysStringLen(loc));
+            SysFreeString(loc);
+        }
+    }
+    if (locUrl.empty() || !IsOwnDocumentUrl(locUrl)) {
+        MessageBoxW(g_hwnd, L"The viewer shows a different document. Press F5 and try again.",
+                    APP_NAME, MB_OK | MB_ICONWARNING);
+        return false;
+    }
     std::wstring mdW, errMsg;
     if (!JsExportMarkdown(mdW, errMsg)) {
         std::wstring msg = L"Could not convert the edited document back to Markdown.";
@@ -905,23 +1948,74 @@ static void LeaveEditMode() {
     SetStatus(L"Preview - Ctrl+E to edit, Ctrl+S to save");
 }
 
-static void OpenFile(const std::wstring& path) {
+// IE on the target build ignores <base href> for relative links: they resolve
+// against the temp copy in %TEMP% instead of the directory of the source file.
+// Make every relative href/src absolute and keep the original value in
+// data-mp-href / data-mp-src, so Ctrl+E -> Ctrl+S still writes relative paths
+// back into the .md source.
+static void AbsolutizeRefs(std::string& html, const std::wstring& dir) {
+    if (dir.empty()) return;
+    static const char* const kAttr[2] = { "href=\"", "src=\"" };
+    static const char* const kData[2] = { " data-mp-href=\"", " data-mp-src=\"" };
+    for (int a = 0; a < 2; a++) {
+        std::string needle = kAttr[a];
+        size_t pos = 0;
+        while ((pos = html.find(needle, pos)) != std::string::npos) {
+            size_t start = pos + needle.size();
+            size_t end = html.find('"', start);
+            if (end == std::string::npos) break;
+            std::string val = html.substr(start, end - start);
+            if (val.empty() || val[0] == '#' || val[0] == '/' ||
+                val.rfind("//", 0) == 0 || val.find(':') != std::string::npos) {
+                pos = end + 1;                 // fragment, absolute or scheme
+                continue;
+            }
+            std::wstring rel = Utf8ToWide(PercentDecodeBytes(val));
+            std::wstring full = dir + rel;
+            wchar_t canon[2048];
+            std::wstring abs = PathCanonicalizeW(canon, full.c_str()) ? canon : full;
+            std::string repl = needle + WideToUtf8(FileUrlFor(abs).c_str()) + "\"" +
+                               kData[a] + val + "\"";
+            html.replace(pos, end - pos + 1, repl);
+            pos += repl.size();
+        }
+    }
+}
+
+static std::wstring AbsolutePath(const std::wstring& path) {
+    wchar_t buf[1024];
+    DWORD n = GetFullPathNameW(path.c_str(), 1024, buf, NULL);
+    if (n == 0 || n >= 1024) return path;
+    return std::wstring(buf, (size_t)n);
+}
+
+static bool OpenFile(const std::wstring& pathIn) {
+    // A relative path (command line, shortcut) makes DirOf() empty, which drops
+    // the <base> and silently resolves every link against %TEMP%.
+    std::wstring path = AbsolutePath(pathIn);
+    if (_wcsicmp(path.c_str(), g_currentPath.c_str()) != 0)
+        g_restoreScrollY = -1;            // only a re-read of the same file restores
     if (g_editing) LeaveEditMode();       // keep the document; we navigate anyway
     if (!FileExists(path)) {
         std::wstring msg = L"File not found:\n" + path;
         MessageBoxW(g_hwnd, msg.c_str(), APP_NAME, MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
     std::string md = ReadFileUtf8(path);
     std::string body;
     if (!MdToHtml(md, body)) body = "<p><em>(render error)</em></p>";
-    AbsolutizeImageSrcs(body, DirOf(path));
 
+    std::wstring dir = DirOf(path);
+    AbsolutizeRefs(body, dir);            // <base> is not honoured by this IE
+    std::string baseUrl = BaseUrlFor(dir);
+    MpLog(L"OpenFile " + path + L" | base=" + Utf8ToWide(baseUrl));
     std::wstring name = BaseName(path);
-    std::string html = BuildHtml(body, name, DirOf(path));
-    ShowHtml(html);
+    std::string html = BuildHtml(body, name, dir, baseUrl);
+
     g_currentPath = path;
+    g_baseUrl = Utf8ToWide(baseUrl);
     g_dirty = false;
+    ShowHtml(html);
     UpdateTitle();
 
     int lines = 0;
@@ -929,6 +2023,67 @@ static void OpenFile(const std::wstring& path) {
     wchar_t st[2600];
     swprintf(st, 2600, L"%s   |   %d lines", path.c_str(), lines);
     SetStatus(st);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// History of opened files (Back / Forward)
+
+static std::vector<std::wstring> g_history;
+static std::vector<long> g_histScroll;  // scroll offset per entry, same indices
+static size_t g_histPos = 0;          // index of the document on screen
+
+// Opens a file and records it in the history. Used by everything that is a
+// user-visible transition (link click, Ctrl+O, drag & drop, command line);
+// OpenFile() itself only renders and never touches the history, so Reload and
+// re-renders after leaving edit mode stay out of it.
+static bool NavigateTo(const std::wstring& path) {
+    long leaveY = CurrentScrollY();                    // read before the document goes
+    if (!OpenFile(path)) return false;
+    if (!g_history.empty() && g_histPos < g_history.size() &&
+        _wcsicmp(g_history[g_histPos].c_str(), g_currentPath.c_str()) == 0)
+        return true;                                   // same file: no duplicate
+    if (g_histPos + 1 < g_history.size())              // drop the forward tail
+        g_history.erase(g_history.begin() + (g_histPos + 1), g_history.end());
+    if (g_histPos + 1 < g_histScroll.size())
+        g_histScroll.erase(g_histScroll.begin() + (g_histPos + 1), g_histScroll.end());
+    if (!g_history.empty() && g_histPos < g_histScroll.size())
+        g_histScroll[g_histPos] = leaveY;              // where the user was
+    g_history.push_back(g_currentPath);
+    g_histScroll.push_back(0);
+    g_histPos = g_history.size() - 1;
+    return true;
+}
+
+// Back/Forward only move through the recorded history; they never add to it.
+// Both directions remember where the user was in the document they leave and
+// put the view back where it was in the document they enter.
+static void HistoryBack() {
+    if (g_history.empty() || g_histPos == 0) return;
+    if (g_editing && !PromptSaveIfDirty()) return;         // cancelled: stay here
+    if (g_histPos < g_histScroll.size()) g_histScroll[g_histPos] = CurrentScrollY();
+    size_t target = g_histPos - 1;
+    long restoreY = target < g_histScroll.size() ? g_histScroll[target] : 0;
+    MpLog(L"back: from " + std::to_wstring(g_histPos) + L" to " +
+          std::to_wstring(target) + L" restore y=" + std::to_wstring(restoreY));
+    if (OpenFile(g_history[target])) {
+        g_histPos = target;
+        if (restoreY > 0) g_restoreScrollY = restoreY;     // applied on load
+    }
+}
+
+static void HistoryForward() {
+    if (g_history.empty() || g_histPos + 1 >= g_history.size()) return;
+    if (g_editing && !PromptSaveIfDirty()) return;         // cancelled: stay here
+    if (g_histPos < g_histScroll.size()) g_histScroll[g_histPos] = CurrentScrollY();
+    size_t target = g_histPos + 1;
+    long restoreY = target < g_histScroll.size() ? g_histScroll[target] : 0;
+    MpLog(L"forward: from " + std::to_wstring(g_histPos) + L" to " +
+          std::to_wstring(target) + L" restore y=" + std::to_wstring(restoreY));
+    if (OpenFile(g_history[target])) {
+        g_histPos = target;
+        if (restoreY > 0) g_restoreScrollY = restoreY;     // applied on load
+    }
 }
 
 static void ShowWelcome() {
@@ -950,10 +2105,11 @@ static void ShowWelcome() {
     std::string md = WideToUtf8(welcome);
     std::string body;
     MdToHtml(md, body);
-    std::string html = BuildHtml(body, L"Welcome", L"");
-    ShowHtml(html);
+    std::string html = BuildHtml(body, L"Welcome", L"", std::string());
     g_currentPath.clear();
+    g_baseUrl.clear();
     g_dirty = false;
+    ShowHtml(html);
     SetWindowTextW(g_hwnd, (std::wstring(APP_NAME) + L" - drop or open a Markdown file").c_str());
     SetStatus(L"Ready - open a .md file (Ctrl+O) or drop it here");
 }
@@ -1142,6 +2298,11 @@ static void CreateBrowser(HWND hwnd) {
     g_wb->put_Top(0);
     g_wb->put_Visible(TRUE);
     g_wb->QueryInterface(IID_IOleInPlaceActiveObject, (void**)&g_pioipa);
+
+    // The sink must be in place before the first navigation: it allows our own
+    // temp document through and cancels everything else.
+    g_events = new BrowserEvents();
+    AdviseBrowserEvents();
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1167,6 +2328,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
+    case WM_INITMENUPOPUP: {
+        HMENU m = (HMENU)wParam;
+        if (m) {
+            EnableMenuItem(m, IDM_BACK,
+                           MF_BYCOMMAND | (g_histPos > 0 ? MF_ENABLED : MF_GRAYED));
+            EnableMenuItem(m, IDM_FORWARD,
+                           MF_BYCOMMAND | (g_histPos + 1 < g_history.size() ? MF_ENABLED : MF_GRAYED));
+        }
+        return 0;
+    }
+
     case WM_TIMER:
         if (wParam == DIRTY_TIMER_ID && g_editing) {
             if (JsGetDirty()) {
@@ -1182,9 +2354,53 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         wchar_t buf[MAX_PATH];
         if (DragQueryFileW(hDrop, 0, buf, MAX_PATH) > 0) {
             if (g_editing && !PromptSaveIfDirty()) break;
-            OpenFile(buf);
+            NavigateTo(buf);
         }
         DragFinish(hDrop);
+        return 0;
+    }
+
+    case WM_APP_OPEN_FILE: {
+        // Posted by the sink when a link points at another markdown file. The
+        // request is owned by the handler; the document is opened here, from the
+        // message loop, never from inside Invoke().
+        OpenRequest* req = (OpenRequest*)lParam;
+        if (!req) return 0;
+        std::wstring path = req->path;
+        std::wstring fragment = req->fragment;
+        delete req;
+        if (g_editing && !PromptSaveIfDirty()) return 0;   // cancelled: stay here
+        g_pendingFragment = fragment;                      // applied on load
+        if (!NavigateTo(path)) g_pendingFragment.clear();
+        return 0;
+    }
+
+    case WM_APP_SCROLL_Y: {
+        long y = (long)lParam;
+        if (y > 0) {
+            std::wstring js = L"__mpScrollToY(" + std::to_wstring(y) + L");";
+            JsEval(js.c_str());
+        }
+        return 0;
+    }
+
+    case WM_APP_SCROLL_FRAGMENT: {
+        // Deferred scroll: execScript must not run inside the sink.
+        std::wstring* p = (std::wstring*)lParam;
+        if (!p) return 0;
+        std::wstring fragment = *p;
+        delete p;
+        ScrollToFragment(fragment);
+        return 0;
+    }
+
+    case WM_APP_SHELL: {
+        // Deferred ShellExecute: same reason (it can pump messages itself).
+        std::wstring* p = (std::wstring*)lParam;
+        if (!p) return 0;
+        std::wstring target = *p;
+        delete p;
+        OpenWithShell(target);
         return 0;
     }
 
@@ -1210,7 +2426,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
             if (GetOpenFileNameW(&ofn)) {
                 LeaveEditMode();
-                OpenFile(file);
+                NavigateTo(file);
             }
             return 0;
         }
@@ -1218,12 +2434,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_editing && !PromptSaveIfDirty()) return 0;
             if (!g_currentPath.empty()) OpenFile(g_currentPath);
             return 0;
+        case IDM_BACK:
+            HistoryBack();
+            return 0;
+        case IDM_FORWARD:
+            HistoryForward();
+            return 0;
         case IDM_EDIT:
             if (g_editing) {
                 if (!PromptSaveIfDirty()) return 0;      // cancelled
-                bool wasDirty = g_dirty;                 // still dirty if user chose No
+                long y = CurrentScrollY();               // keep the place: the
+                MpLog(L"edit exit: y=" + std::to_wstring(y));
+                if (y > 0) g_restoreScrollY = y;         // re-read starts at the top
                 LeaveEditMode();
-                if (wasDirty && !g_currentPath.empty()) OpenFile(g_currentPath);
+                // Always re-render from the file: after a save the document on
+                // disk can differ from the DOM (markdown typed as text only
+                // becomes a link/heading when it is parsed again), and if the
+                // user chose not to save, the edits are dropped as before.
+                if (!g_currentPath.empty()) OpenFile(g_currentPath);
             } else {
                 EnterEditMode();
             }
@@ -1253,6 +2481,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_DESTROY:
+        // Detach the sink before the control goes away: otherwise IE calls
+        // back into a freed object while shutting down.
+        UnadviseBrowserEvents();
+        if (g_events) {
+            g_events->Release();
+            g_events = NULL;
+        }
         if (g_wb) {
             g_wb->Stop();
             g_wb->Release();
@@ -1274,6 +2509,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DeleteFileW(g_tempHtmlPath.c_str());
             g_tempHtmlPath.clear();
         }
+        for (size_t i = 0; i < g_tempFiles.size(); i++) DeleteFileW(g_tempFiles[i].c_str());
+        g_tempFiles.clear();
         PostQuitMessage(0);
         return 0;
     }
@@ -1308,6 +2545,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     HMENU fileMenu = CreatePopupMenu();
     AppendMenuW(fileMenu, MF_STRING, IDM_OPEN, L"&Open...\tCtrl+O");
     AppendMenuW(fileMenu, MF_STRING, IDM_RELOAD, L"&Reload\tF5");
+    AppendMenuW(fileMenu, MF_STRING, IDM_BACK, L"&Back\tAlt+Left, BkSp");
+    AppendMenuW(fileMenu, MF_STRING, IDM_FORWARD, L"&Forward\tAlt+Right");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(fileMenu, MF_STRING, IDM_EDIT, L"&Edit / Preview\tCtrl+E");
     AppendMenuW(fileMenu, MF_STRING, IDM_SAVE, L"&Save\tCtrl+S");
@@ -1331,28 +2570,65 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         { FVIRTKEY, VK_F5, IDM_RELOAD },
         { FCONTROL | FVIRTKEY, 'E', IDM_EDIT },
         { FCONTROL | FVIRTKEY, 'S', IDM_SAVE },
+        { FALT | FVIRTKEY, VK_LEFT, IDM_BACK },
+        { FALT | FVIRTKEY, VK_RIGHT, IDM_FORWARD },
     };
-    HACCEL hAccel = CreateAcceleratorTableW(accels, 4);
+    HACCEL hAccel = CreateAcceleratorTableW(accels, 6);
 
     int nArgs = 0;
+    // -d (undocumented) keeps a trace in %TEMP%\MarkPeek.log; without it the
+    // program writes nothing. Any other non-switch argument is the file to open.
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &nArgs);
     std::wstring initial;
-    if (nArgs > 1 && argv) initial = argv[1];
-    if (argv) LocalFree(argv);
+    if (argv) {
+        for (int i = 1; i < nArgs; i++) {
+            std::wstring a = argv[i];
+            if (a == L"-d" || a == L"/d" || a == L"--debug") { g_logEnabled = true; continue; }
+            if (initial.empty() && !a.empty() && a[0] != L'-') initial = a;
+        }
+        LocalFree(argv);
+    }
+    MpLog(L"=== MarkPeek build " MP_BUILD_TAG L" ===");
 
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);
 
     if (!initial.empty() && FileExists(initial))
-        OpenFile(initial);
+        NavigateTo(initial);
     else
         ShowWelcome();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        // Backspace goes back in the preview, the way IE did it. In edit mode
+        // the key must reach the contenteditable, and with a modifier held it
+        // belongs to someone else (Shift+Backspace is not claimed here).
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_BACK && !g_editing &&
+            GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+            GetKeyState(VK_SHIFT) >= 0) {
+            HistoryBack();
+            continue;
+        }
+        // Ctrl+P formats the block under the caret from its leading marker
+        // ("## " -> heading, "* " -> bullet, "1. " -> numbered list). It is an
+        // explicit key on purpose: a typing rule fired mid-word and moved the
+        // caret. VK_P is layout independent, so this works in RU too.
+        if (g_editing && msg.message == WM_KEYDOWN && msg.wParam == 'P' &&
+            GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0 &&
+            GetKeyState(VK_SHIFT) >= 0) {
+            JsEval(L"__mpFormatBlock();");
+            std::wstring fr;
+            if (GetBodyAttribute(L"data-mp-rule", fr)) MpLog(L"format: " + fr);
+            continue;
+        }
         if (!TranslateAcceleratorW(g_hwnd, hAccel, &msg)) {
+            // Always offer the message to the control: MSHTML handles its
+            // accelerators (Ctrl+C/V/X/Z/A, Shift+Del) in
+            // IOleInPlaceActiveObject::TranslateAccelerator, not in its window
+            // procedure - skipping it in edit mode is why the clipboard keys
+            // did nothing there while plain typing still worked.
             BOOL handled = FALSE;
-            if (!g_editing && g_pioipa)
+            if (g_pioipa)
                 handled = (g_pioipa->TranslateAccelerator(&msg) == S_OK);
             if (!handled) {
                 TranslateMessage(&msg);
